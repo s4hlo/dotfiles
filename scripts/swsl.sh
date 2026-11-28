@@ -58,6 +58,18 @@ else
         gunzip >~/.local/bin/tree-sitter && chmod +x ~/.local/bin/tree-sitter
 fi
 
+# tmux popups need fzf >= 0.63 (--no-input, show-input, --footer); apt is older
+fzf_min=0.63.0
+fzf_ver=$(fzf --version 2>/dev/null | cut -d' ' -f1 || true)
+if [ -n "$fzf_ver" ] && [ "$(printf '%s\n' "$fzf_min" "$fzf_ver" | sort -V | head -1)" = "$fzf_min" ]; then
+    echo "fzf $fzf_ver"
+else
+    mkdir -p ~/.local/bin
+    fzf_tag=$(curl -fsSL https://api.github.com/repos/junegunn/fzf/releases/latest | jq -r .tag_name)
+    curl -fsSL "https://github.com/junegunn/fzf/releases/download/$fzf_tag/fzf-${fzf_tag#v}-linux_amd64.tar.gz" |
+        tar -xz -C ~/.local/bin fzf
+fi
+
 log "WSL packages installed!" 0
 log "Creating WSL symlinks..." 0
 link_common
