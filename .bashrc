@@ -82,6 +82,7 @@ eval "$(zoxide init bash)"
 
 [ -f /usr/share/doc/fzf/examples/key-bindings.bash ] && source /usr/share/doc/fzf/examples/key-bindings.bash
 [ -f /usr/share/bash-completion/completions/fzf ] && source /usr/share/bash-completion/completions/fzf
+[ -f ~/.fzf.bash ] && source ~/.fzf.bash
 
 [ -f ~/dotfiles/shell/nvm.sh ] && . ~/dotfiles/shell/nvm.sh
 
