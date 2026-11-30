@@ -11,19 +11,21 @@ self=$(readlink -f "$0")
 refresh=2 # seconds between list refreshes while the picker is open
 
 # "pane_id status" for every claude session in tmux, from
-# ~/.claude/sessions/<pid>.json (never the .key files).
+# ~/.claude/sessions/<pid>.json (never the .key files). Files of dead pids
+# pile up there, so only the ones whose process is alive are read.
 claude_status() {
-    local f
-    for f in ~/.claude/sessions/[0-9]*.json; do
-        [ -f "$f" ] && jq -r 'select(.tmux) | "\(.tmux | sub(".*\\."; "")) \(.status)"' "$f" 2>/dev/null
-    done
+  local f pid
+  for f in ~/.claude/sessions/[0-9]*.json; do
+    pid=${f##*/}
+    [ -d "/proc/${pid%.json}" ] && jq -r 'select(.tmux) | "\(.tmux | sub(".*\\."; "")) \(.status)"' "$f" 2>/dev/null
+  done
 }
 
 # Git branch and status of a repo, shown like starship's defaults (same as ccm):
 # magenta branch, then a red [=$✘»!+?⇡] badge, empty when clean and in sync.
 git_info() {
-    git --no-optional-locks -C "$1" status --porcelain=v2 --branch --show-stash 2>/dev/null |
-        awk -v i_branch=$'' '
+  git --no-optional-locks -C "$1" status --porcelain=v2 --branch --show-stash 2>/dev/null |
+    awk -v i_branch=$'' '
         /^# branch.oid/  { oid = $3 == "(initial)" ? "" : substr($3, 1, 7) }
         /^# branch.head/ { head = $3 }
         /^# branch.ab/   { ahead = substr($3, 2) + 0 > 0; behind = substr($4, 2) + 0 > 0 }
@@ -51,24 +53,24 @@ git_info() {
 }
 
 list() {
-    local now cur status
-    now=$(date +%s)
-    cur=$(tmux display -p '#{pane_id}')
-    status=$(claude_status | tr ' \n' '= ')
-    declare -A root info
-    tmux list-panes -a -F '#{pane_id}	#{pane_current_path}	#{window_index}.#{pane_index}	#{session_name}	#{pane_current_command}	#{window_activity}	#{pane_title}' |
-        while IFS=$'\t' read -r id path wp sess cmd act title; do
-            if [ -z "${root[$path]+x}" ]; then
-                root[$path]=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$path")
-            fi
-            r=${root[$path]}
-            [ -n "${info[$r]+x}" ] || info[$r]=$(git_info "$r")
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "${r##*/}" "$r" "${info[$r]}" "$sess" "$wp" "$id" "$path" "$cmd" "$((now - act))" "$title"
-        done |
-        sort -t $'\t' -k1,1 -k2,2 -k4,4 -k5,5V |
-        awk -F '\t' -v home="$HOME" -v cur="$cur" -v status="$status" \
-            -v i_claude=$'' -v i_nvim=$'' -v i_term=$'' '
+  local now cur status
+  now=$(date +%s)
+  cur=$(tmux display -p '#{pane_id}')
+  status=$(claude_status | tr ' \n' '= ')
+  declare -A root info
+  tmux list-panes -a -F '#{pane_id}	#{pane_current_path}	#{window_index}.#{pane_index}	#{session_name}	#{pane_current_command}	#{window_activity}	#{pane_title}' |
+    while IFS=$'\t' read -r id path wp sess cmd act title; do
+      if [ -z "${root[$path]+x}" ]; then
+        root[$path]=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$path")
+      fi
+      r=${root[$path]}
+      [ -n "${info[$r]+x}" ] || info[$r]=$(git_info "$r")
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "${r##*/}" "$r" "${info[$r]}" "$sess" "$wp" "$id" "$path" "$cmd" "$((now - act))" "$title"
+    done |
+    sort -t $'\t' -k1,1 -k2,2 -k4,4 -k5,5V |
+    awk -F '\t' -v home="$HOME" -v cur="$cur" -v status="$status" \
+      -v i_claude=$'󰭹 ' -v i_nvim=$'' -v i_term=$'' '
             function tilde(p) { return index(p, home) == 1 ? "~" substr(p, length(home) + 1) : p }
             function age(s) {
                 if (s < 60) return s "s"
@@ -92,13 +94,15 @@ list() {
                 }
                 # claude titles itself "<glyph> <chat name>"; status: ● working, ○ waiting for you
                 if (cmd == "claude") {
-                    icon = i_claude
+                    icon = "\033[38;5;208m" i_claude R
                     label = title; sub(/^[^[:alnum:]]+ /, "", label)
                     mark = st[id] == "busy" ? "\033[32m●" R : st[id] == "idle" ? "\033[33m○" R : DIM "?" R
                 } else {
-                    icon = (cmd == "nvim") ? i_nvim : i_term
+                    # icon color: nvim green, shells uncolored, anything else yellow
+                    shell = cmd ~ /^-?(ba|z|fi|da)?sh$/
+                    icon = (cmd == "nvim") ? "\033[32m" i_nvim R : shell ? i_term : "\033[33m" i_term R
                     label = cmd
-                    mark = (cmd ~ /^-?(ba|z|fi|da)?sh$/) ? " " : DIM "·" R
+                    mark = shell ? " " : DIM "·" R
                 }
                 # dir inside the project, when the pane is not at its root
                 sub_dir = (path != root && index(path, root "/") == 1) ? substr(path, length(root) + 2) : ""
@@ -115,26 +119,26 @@ line_of() { awk -F '\t' -v id="$2" '$1 == id { print NR; exit }' "$1"; }
 
 case $1 in
 --list)
-    list
-    exit
-    ;;
+  list
+  exit
+  ;;
 --on-load)
-    # Runs after every (re)load. Put the cursor back on the pane it was on
-    # (not while searching: positions then refer to the filtered list), then
-    # reload again after a pause; reload-sync keeps the old list meanwhile.
-    dir=$2 query=$3
-    if [ -z "$query" ]; then
-        n=$(line_of "$dir/list" "$(cat "$dir/focus")")
-        [ -n "$n" ] && printf 'pos(%s)+' "$n"
-    fi
-    printf "refresh-preview+reload-sync(sleep %s; '%s' --list | tee '%s/list')" "$refresh" "$self" "$dir"
-    exit
-    ;;
+  # Runs after every (re)load. Put the cursor back on the pane it was on
+  # (not while searching: positions then refer to the filtered list), then
+  # reload again after a pause; reload-sync keeps the old list meanwhile.
+  dir=$2 query=$3
+  if [ -z "$query" ]; then
+    n=$(line_of "$dir/list" "$(cat "$dir/focus")")
+    [ -n "$n" ] && printf 'pos(%s)+' "$n"
+  fi
+  printf "refresh-preview+reload-sync(sleep %s; '%s' --list | tee '%s/list')" "$refresh" "$self" "$dir"
+  exit
+  ;;
 esac
 
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-list >"$dir/list"
+# the list is piped into fzf as it is built, so the popup opens right away
 # start on the pane that was focused when the picker opened
 tmux display -p '#{pane_id}' >"$dir/focus"
 
@@ -144,18 +148,18 @@ skip_down="transform([ -z {1} ] && echo down || :)"
 skip_up="transform([ -z {1} ] && { [ {n} = 0 ] && echo down || echo up; } || :)"
 
 sel=$(
-    fzf --ansi --no-sort --reverse --no-input --prompt 'search> ' \
-        --delimiter '\t' --with-nth 3 \
-        --footer 'enter go · / search · x kill · r rename window · n new window here · q quit' \
-        --bind "load:transform('$self' --on-load '$dir' {q})" \
-        --bind "focus:execute-silent([ -n {1} ] && echo {1} >'$dir/focus')" \
-        --bind "j:down+$skip_down,k:up+$skip_up,g:first+$skip_down,G:last,q:abort" \
-        --bind '/:show-input+unbind(j,k,g,G,q,x,r,n,/)' \
-        --bind "x:execute([ -n {1} ] && { printf 'kill this pane? [y/N] '; read -rn1 a; [ \"\$a\" = y ] && tmux kill-pane -t {1}; })+$reload" \
-        --bind "r:execute([ -n {1} ] && { read -rp 'window name: ' n && [ -n \"\$n\" ] && tmux rename-window -t {1} \"\$n\"; })+$reload" \
-        --bind 'n:execute-silent(tmux new-window -c {2})+abort' \
-        --preview '[ -n {1} ] && tmux capture-pane -ep -t {1}' \
-        --preview-window 'right,50%' <"$dir/list"
+  fzf --ansi --no-sort --reverse --no-input --prompt 'search> ' \
+    --delimiter '\t' --with-nth 3 \
+    --footer 'enter go · / search · x kill · r rename window · n new window here · q quit' \
+    --bind "load:transform('$self' --on-load '$dir' {q})" \
+    --bind "focus:execute-silent([ -n {1} ] && echo {1} >'$dir/focus')" \
+    --bind "j:down+$skip_down,k:up+$skip_up,g:first+$skip_down,G:last,q:abort" \
+    --bind '/:show-input+unbind(j,k,g,G,q,x,r,n,/)' \
+    --bind "x:execute([ -n {1} ] && { printf 'kill this pane? [y/N] '; read -rn1 a; [ \"\$a\" = y ] && tmux kill-pane -t {1}; })+$reload" \
+    --bind "r:execute([ -n {1} ] && { read -rp 'window name: ' n && [ -n \"\$n\" ] && tmux rename-window -t {1} \"\$n\"; })+$reload" \
+    --bind 'n:execute-silent(tmux new-window -c {2})+abort' \
+    --preview '[ -n {1} ] && tmux capture-pane -ep -t {1}' \
+    --preview-window 'right,50%' < <(list | tee "$dir/list")
 )
 
 id=${sel%%$'\t'*}
