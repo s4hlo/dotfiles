@@ -6,43 +6,13 @@
 # Each line is "dir<TAB>display".
 
 self=$(readlink -f "$0")
+. "${self%/*}/lib.sh"
 
 # project of every pane: its git repo root, or its dir outside a repo
 panes=$(tmux list-panes -a -F '#{pane_id}	#{pane_current_path}' |
     while IFS=$'\t' read -r id path; do
-        printf '%s\t%s\t%s\n' "$id" "$path" "$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$path")"
+        printf '%s\t%s\t%s\n' "$id" "$path" "$(project_root "$path")"
     done)
-
-# Git branch and status of a dir, shown like starship's defaults (same as the
-# pane picker): magenta branch, red [=$✘»!+?⇡] badge, empty when clean.
-git_info() {
-    git --no-optional-locks -C "$1" status --porcelain=v2 --branch --show-stash 2>/dev/null |
-        awk -v i_branch=$'\ue725' '
-        /^# branch.oid/  { oid = $3 == "(initial)" ? "" : substr($3, 1, 7) }
-        /^# branch.head/ { head = $3 }
-        /^# branch.ab/   { ahead = substr($3, 2) + 0 > 0; behind = substr($4, 2) + 0 > 0 }
-        /^# stash/       { stashed = $3 + 0 > 0 }
-        /^[12] / {
-            x = substr($2, 1, 1); y = substr($2, 2, 1)
-            if (x != ".") staged = 1
-            if (y == "M") modified = 1
-            if (x == "D" || y == "D") deleted = 1
-            if ($1 == "2" && x == "R") renamed = 1
-        }
-        /^u /  { conflicted = 1 }
-        /^\? / { untracked = 1 }
-        END {
-            if (head == "") exit
-            R = "\033[0m"
-            br = head == "(detached)" ? oid : head
-            out = br != "" ? "\033[1;35m" i_branch " " br R : ""
-            b = (conflicted ? "=" : "") (stashed ? "$" : "") (deleted ? "✘" : "") (renamed ? "»" : "") \
-                (modified ? "!" : "") (staged ? "+" : "") (untracked ? "?" : "") \
-                (ahead && behind ? "⇕" : ahead ? "⇡" : behind ? "⇣" : "")
-            if (b != "") out = out " \033[1;31m[" b "]" R
-            print out
-        }'
-}
 
 # first pane in project $1: one whose repo root or dir is $1
 pane_in() { awk -F '\t' -v d="$1" '$3 == d || $2 == d { print $1; exit }' <<<"$panes"; }
@@ -84,14 +54,13 @@ fi
 
 sel=$(
     zoxide query -l | sed 's/$/\t/' | render |
-        fzf --ansi --no-sort --reverse --no-input --prompt 'search> ' \
+        popup_fzf \
             --bind "load:reload-sync('$self' --list-git)+unbind(load)" \
-            --delimiter '\t' --with-nth 2 \
+            --with-nth 2 \
             --footer 'enter go (● already open) · n new window · / search · q quit' \
             --bind 'j:down,k:up,g:first,G:last,q:abort,n:execute-silent(tmux new-window -c {1})+abort' \
             --bind '/:show-input+unbind(j,k,g,G,q,n,/)' \
-            --preview 'git -C {1} -c color.status=always status -sb 2>/dev/null | head -20; echo; ls -A --color=always {1}' \
-            --preview-window 'right,50%'
+            --preview 'git -C {1} -c color.status=always status -sb 2>/dev/null | head -20; echo; ls -A --color=always {1}'
 )
 
 dir=${sel%%$'\t'*}

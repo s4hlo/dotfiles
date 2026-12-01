@@ -1,0 +1,150 @@
+# Shared by the tmux fzf popups (pane-picker.sh, window-picker.sh,
+# projects.sh). Sourced, not run; the script sourcing it sets $self.
+
+# Git branch and status of a repo, shown like starship's defaults:
+# magenta branch, then a red [=$✘»!+?⇡] badge, empty when clean and in sync.
+git_info() {
+  git --no-optional-locks -C "$1" status --porcelain=v2 --branch --show-stash 2>/dev/null |
+    awk -v i_branch=$'' '
+        /^# branch.oid/  { oid = $3 == "(initial)" ? "" : substr($3, 1, 7) }
+        /^# branch.head/ { head = $3 }
+        /^# branch.ab/   { ahead = substr($3, 2) + 0 > 0; behind = substr($4, 2) + 0 > 0 }
+        /^# stash/       { stashed = $3 + 0 > 0 }
+        /^[12] / {
+            x = substr($2, 1, 1); y = substr($2, 2, 1)
+            if (x != ".") staged = 1
+            if (y == "M") modified = 1
+            if (x == "D" || y == "D") deleted = 1
+            if ($1 == "2" && x == "R") renamed = 1
+        }
+        /^u /  { conflicted = 1 }
+        /^\? / { untracked = 1 }
+        END {
+            if (head == "") exit
+            R = "\033[0m"
+            br = head == "(detached)" ? oid : head
+            out = br != "" ? "\033[1;35m" i_branch " " br R : ""
+            b = (conflicted ? "=" : "") (stashed ? "$" : "") (deleted ? "✘" : "") (renamed ? "»" : "") \
+                (modified ? "!" : "") (staged ? "+" : "") (untracked ? "?" : "") \
+                (ahead && behind ? "⇕" : ahead ? "⇡" : behind ? "⇣" : "")
+            if (b != "") out = out " \033[1;31m[" b "]" R
+            print out
+        }'
+}
+
+# Git repo root of dir $1, or $1 itself outside a repo.
+project_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$1"; }
+
+# "pane_id status" for every claude session in tmux, from
+# ~/.claude/sessions/<pid>.json (never the .key files). Files of dead pids
+# pile up there, so only the ones whose process is alive are read.
+claude_status() {
+  local f pid
+  for f in ~/.claude/sessions/[0-9]*.json; do
+    pid=${f##*/}
+    [ -d "/proc/${pid%.json}" ] && jq -r 'select(.tmux) | "\(.tmux | sub(".*\\."; "")) \(.status)"' "$f" 2>/dev/null
+  done
+}
+
+# ---- awk rendering of pane lines -------------------------------------------
+
+# pane_awk PROGRAM [awk args...]: awk over tab-separated input with the helpers
+# below prepended to PROGRAM. Before PROGRAM runs: R, DIM (colors), CUR (the
+# focused pane id) and st[pane_id] (claude status) are set.
+pane_awk() {
+  local prog=$1
+  shift
+  awk -F '\t' -v home="$HOME" -v cur="$(tmux display -p '#{pane_id}')" \
+    -v status="$(claude_status | tr ' \n' '= ')" \
+    -v i_claude=$'\U000f0b79 ' -v i_nvim=$'' -v i_term=$'' \
+    -v dot=$'●' -v ring=$'○' -v here=$'◂' -v middot=$'·' \
+    "$@" "$_pane_awk_lib$prog"
+}
+
+_pane_awk_lib='
+    BEGIN {
+        R = "\033[0m"; DIM = "\033[90m"; CUR = cur
+        n = split(status, kv, " ")
+        for (i = 1; i <= n; i++) { split(kv[i], p, "="); st[p[1]] = p[2] }
+    }
+    function tilde(p) { return index(p, home) == 1 ? "~" substr(p, length(home) + 1) : p }
+    function age(s) {
+        if (s < 60) return s "s"
+        if (s < 3600) return int(s / 60) "m"
+        if (s < 86400) return int(s / 3600) "h"
+        return int(s / 86400) "d"
+    }
+    # Sets MARK, ICON and LABEL for pane id/cmd/title. Claude titles itself
+    # "<glyph> <chat name>"; its mark is ● working, ○ waiting for you.
+    # Icon colors: claude orange, nvim green, shells uncolored, anything else yellow.
+    function pane_parts(id, cmd, title,    shell) {
+        if (cmd == "claude") {
+            ICON = "\033[38;5;208m" i_claude R
+            LABEL = title; sub(/^[^[:alnum:]]+ /, "", LABEL)
+            MARK = st[id] == "busy" ? "\033[32m" dot R : st[id] == "idle" ? "\033[33m" ring R : DIM "?" R
+        } else {
+            shell = cmd ~ /^-?(ba|z|fi|da)?sh$/
+            ICON = (cmd == "nvim") ? "\033[32m" i_nvim R : shell ? i_term : "\033[33m" i_term R
+            LABEL = cmd
+            MARK = shell ? " " : DIM middot R
+        }
+    }
+    # "  ◂ here" when pane id is the focused one
+    function here_tag(id) { return id == CUR ? "  \033[36m" here " here" R : "" }
+'
+
+# ---- live fzf picker ----------------------------------------------------------
+# A picker that refreshes its list every $refresh seconds while open and keeps
+# the cursor on the same item. The script defines list(), which prints lines
+# whose first tab field is the item id (empty on lines that can't be picked),
+# and calls picker_dispatch "$@" before anything else, then:
+#   picker_init FOCUS_ID      (sets $reload, for binds that change the list)
+#   sel=$(picker_fzf [fzf args...])
+
+refresh=2 # seconds between list refreshes while a picker is open
+
+# Line number of item $2 in list file $1.
+line_of() { awk -F '\t' -v id="$2" '$1 == id { print NR; exit }' "$1"; }
+
+# Handles the calls fzf makes back into the script: --list (reload) and
+# --on-load (after every load: put the cursor back on its item, unless
+# searching, since positions then refer to the filtered list, then reload
+# again after a pause; reload-sync keeps the old list meanwhile).
+picker_dispatch() {
+  case $1 in
+  --list)
+    list
+    exit
+    ;;
+  --on-load)
+    local dir=$2 query=$3 n
+    if [ -z "$query" ]; then
+      n=$(line_of "$dir/list" "$(cat "$dir/focus")")
+      [ -n "$n" ] && printf 'pos(%s)+' "$n"
+    fi
+    printf "refresh-preview+reload-sync(sleep %s; '%s' --list | tee '%s/list')" "$refresh" "$self" "$dir"
+    exit
+    ;;
+  esac
+}
+
+picker_init() {
+  picker_dir=$(mktemp -d)
+  trap 'rm -rf "$picker_dir"' EXIT
+  printf '%s\n' "$1" >"$picker_dir/focus"
+  reload="reload('$self' --list | tee '$picker_dir/list')"
+}
+
+# fzf with the look shared by all popups (also used by projects.sh)
+popup_fzf() {
+  fzf --ansi --no-sort --reverse --no-input --prompt 'search> ' \
+    --delimiter '\t' --preview-window 'right,50%' "$@"
+}
+
+# popup_fzf fed by list(), the list piped in as it is built so the popup opens right away
+picker_fzf() {
+  popup_fzf \
+    --bind "load:transform('$self' --on-load '$picker_dir' {q})" \
+    --bind "focus:execute-silent([ -n {1} ] && echo {1} >'$picker_dir/focus')" \
+    "$@" < <(list | tee "$picker_dir/list")
+}
