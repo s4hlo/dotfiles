@@ -46,6 +46,19 @@ list() {
             }'
 }
 
+# --jump LIST N DIR: fzf action moving from item N (0-based) to the first
+# pane of the next project (DIR=1) or of this one, then the one before (DIR=-1)
+if [ "$1" = --jump ]; then
+  awk -F '\t' -v cur="$(($3 + 1))" -v dir="$4" '
+        $1 == "" { if (NR <= cur) { prev = here; here = NR } else if (!next_h) next_h = NR }
+        END {
+            if (dir > 0) t = next_h
+            else t = (cur > here + 1) ? here : prev
+            if (t) print "pos(" t + 1 ")"
+        }' "$2"
+  exit
+fi
+
 picker_dispatch "$@"
 # start on the pane that was focused when the picker opened
 picker_init "$(tmux display -p '#{pane_id}')"
@@ -56,9 +69,10 @@ skip_up="transform([ -z {1} ] && { [ {n} = 0 ] && echo down || echo up; } || :)"
 
 sel=$(
   picker_fzf --with-nth 3 \
-    --footer 'enter go · / search · x kill · r rename window · n new window here · q quit' \
+    --footer 'enter go · J/K next/prev project · / search · x kill · r rename window · n new window here · q quit' \
     --bind "j:down+$skip_down,k:up+$skip_up,g:first+$skip_down,G:last,q:abort" \
-    --bind '/:show-input+unbind(j,k,g,G,q,x,r,n,/)' \
+    --bind "J:transform('$self' --jump '$picker_dir/list' {n} 1),K:transform('$self' --jump '$picker_dir/list' {n} -1)" \
+    --bind '/:show-input+unbind(j,k,J,K,g,G,q,x,r,n,/)' \
     --bind "x:execute([ -n {1} ] && { printf 'kill this pane? [y/N] '; read -rn1 a; [ \"\$a\" = y ] && tmux kill-pane -t {1}; })+$reload" \
     --bind "r:execute([ -n {1} ] && { read -rp 'window name: ' n && [ -n \"\$n\" ] && tmux rename-window -t {1} \"\$n\"; })+$reload" \
     --bind 'n:execute-silent(tmux new-window -c {2})+abort' \
