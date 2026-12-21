@@ -15,13 +15,16 @@ list() {
   now=$(date +%s)
   declare -A root info
   tmux list-panes -a -F '#{pane_id}	#{pane_current_path}	#{window_index}.#{pane_index}	#{session_name}	#{pane_current_command}	#{window_activity}	#{pane_title}' |
-    while IFS=$'\t' read -r id path wp sess cmd act title; do
-      [ -n "${root[$path]+x}" ] || root[$path]=$(project_root "$path")
-      r=${root[$path]}
-      [ -n "${info[$r]+x}" ] || info[$r]=$(git_info "$r")
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "${r##*/}" "$r" "${info[$r]}" "$sess" "$wp" "$id" "$path" "$cmd" "$((now - act))" "$title"
-    done |
+    {
+      while IFS=$'\t' read -r id path wp sess cmd act title; do
+        [ -n "${root[$path]+x}" ] || root[$path]=$(project_root "$path")
+        r=${root[$path]}
+        [ -n "${info[$r]+x}" ] || info[$r]=$(git_info_cached "$r")
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+          "${r##*/}" "$r" "${info[$r]}" "$sess" "$wp" "$id" "$path" "$cmd" "$((now - act))" "$title"
+      done
+      git_cache_refresh "${!info[@]}"
+    } |
     sort -t $'\t' -k1,1 -k2,2 -k4,4 -k5,5V |
     pane_awk '
             {

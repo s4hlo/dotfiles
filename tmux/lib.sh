@@ -32,6 +32,32 @@ git_info() {
         }'
 }
 
+# git status is slow on big repos, so pickers show the last known git_info
+# from a cache and refresh it in the background; the next list reload
+# (every $refresh seconds) picks up the fresh value.
+git_cache=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-pickers/git
+
+# git_info_cached DIR: last known git_info of DIR, empty the first time
+git_info_cached() {
+  local f="$git_cache/${1//\//%}"
+  [ -f "$f" ] && printf '%s' "$(<"$f")"
+}
+
+# git_cache_refresh DIR...: recompute git_info of each DIR in the background,
+# in parallel; skipped when a refresh is still running
+git_cache_refresh() {
+  [ $# -gt 0 ] || return
+  mkdir -p "$git_cache"
+  (
+    flock -n 9 || exit
+    for d in "$@"; do
+      f="$git_cache/${d//\//%}"
+      { git_info "$d" >"$f.tmp" && mv "$f.tmp" "$f"; } &
+    done
+    wait
+  ) 9>"$git_cache/.lock" </dev/null >/dev/null 2>&1 &
+}
+
 # Git repo root of dir $1, or $1 itself outside a repo.
 project_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$1"; }
 
@@ -39,11 +65,20 @@ project_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s
 # ~/.claude/sessions/<pid>.json (never the .key files). Files of dead pids
 # pile up there, so only the ones whose process is alive are read.
 claude_status() {
-  local f pid
+  local f pid live=()
   for f in ~/.claude/sessions/[0-9]*.json; do
     pid=${f##*/}
-    [ -d "/proc/${pid%.json}" ] && jq -r 'select(.tmux) | "\(.tmux | sub(".*\\."; "")) \(.status)"' "$f" 2>/dev/null
+    [ -d "/proc/${pid%.json}" ] && live+=("$f")
   done
+  [ ${#live[@]} -gt 0 ] || return 0
+  local q='select(.tmux) | "\(.tmux | sub(".*\\."; "")) \(.status)"' out
+  # one jq for all files; if one is unreadable (e.g. caught mid-write) jq
+  # stops there, so fall back to one jq per file
+  if out=$(jq -r "$q" "${live[@]}" 2>/dev/null); then
+    [ -n "$out" ] && printf '%s\n' "$out"
+  else
+    for f in "${live[@]}"; do jq -r "$q" "$f" 2>/dev/null; done
+  fi
 }
 
 # ---- awk rendering of pane lines -------------------------------------------
