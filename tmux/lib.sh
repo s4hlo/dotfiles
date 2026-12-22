@@ -61,7 +61,8 @@ git_cache_refresh() {
 # Git repo root of dir $1, or $1 itself outside a repo.
 project_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$1"; }
 
-# "pane_id status" for every claude session in tmux, from
+# "pane_id status since" for every claude session in tmux, since being when the
+# status last changed (epoch): idle, that is when claude last replied. From
 # ~/.claude/sessions/<pid>.json (never the .key files). Files of dead pids
 # pile up there, so only the ones whose process is alive are read.
 claude_status() {
@@ -71,7 +72,7 @@ claude_status() {
     [ -d "/proc/${pid%.json}" ] && live+=("$f")
   done
   [ ${#live[@]} -gt 0 ] || return 0
-  local q='select(.tmux) | "\(.tmux | sub(".*\\."; "")) \(.status)"' out
+  local q='select(.tmux) | "\(.tmux | sub(".*\\."; "")) \(.status) \((.statusUpdatedAt // 0) / 1000 | floor)"' out
   # one jq for all files; if one is unreadable (e.g. caught mid-write) jq
   # stops there, so fall back to one jq per file
   if out=$(jq -r "$q" "${live[@]}" 2>/dev/null); then
@@ -85,14 +86,16 @@ claude_status() {
 
 # pane_awk PROGRAM [awk args...]: awk over tab-separated input with the helpers
 # below prepended to PROGRAM. Before PROGRAM runs: R, DIM (colors), CUR (the
-# focused pane id) and st[pane_id] (claude status) are set.
+# focused pane id), st[pane_id] (claude status) and since[pane_id] (epoch of its
+# last message) are set.
 pane_awk() {
   local prog=$1
   shift
-  awk -F '\t' -v home="$HOME" -v cur="$(tmux display -p '#{pane_id}')" \
+  awk -F '\t' -v home="$HOME" -v cur="$(tmux display -p '#{pane_id}')" -v now="$(date +%s)" \
     -v status="$(claude_status | tr ' \n' '= ')" \
     -v i_claude=$'\U000f0b79 ' -v i_nvim=$'' -v i_term=$'' \
     -v dot=$'●' -v ring=$'○' -v here=$'◂' -v middot=$'·' \
+    -v i_msg=$'\U000f0361' -v i_win=$'\uf2d0' \
     "$@" "$_pane_awk_lib$prog"
 }
 
@@ -100,7 +103,7 @@ _pane_awk_lib='
     BEGIN {
         R = "\033[0m"; DIM = "\033[90m"; CUR = cur
         n = split(status, kv, " ")
-        for (i = 1; i <= n; i++) { split(kv[i], p, "="); st[p[1]] = p[2] }
+        for (i = 1; i <= n; i++) { split(kv[i], p, "="); st[p[1]] = p[2]; since[p[1]] = p[3] }
     }
     function tilde(p) { return index(p, home) == 1 ? "~" substr(p, length(home) + 1) : p }
     function age(s) {
@@ -108,6 +111,15 @@ _pane_awk_lib='
         if (s < 3600) return int(s / 60) "m"
         if (s < 86400) return int(s / 3600) "h"
         return int(s / 86400) "d"
+    }
+    # "<message icon> 3h  <window icon> 5m": time since the last message of the claude chat in pane
+    # id, orange after 8 hours, then since the last tmux activity in its window (idle
+    # seconds). Other panes, or chats with no known time, only get the latter.
+    function pane_age(id, cmd, idle,    s, win) {
+        win = DIM i_win " " age(idle) R
+        if (cmd != "claude" || !since[id]) return win
+        s = now - since[id]; if (s < 0) s = 0
+        return (s >= 28800 ? "\033[38;5;208m" : DIM) i_msg " " age(s) R "  " win
     }
     # Sets MARK, ICON and LABEL for pane id/cmd/title. Claude titles itself
     # "<glyph> <chat name>"; its mark is ● working, ○ waiting for you.

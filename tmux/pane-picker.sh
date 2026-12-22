@@ -41,7 +41,7 @@ list() {
                 sub_dir = (path != root && index(path, root "/") == 1) ? substr(path, length(root) + 2) : ""
                 line = "  " MARK " " DIM sess ":" R wp "  " ICON "  " LABEL
                 if (sub_dir != "") line = line "  " DIM sub_dir R
-                line = line "  " DIM age(idle) R here_tag(id)
+                line = line "  " pane_age(id, cmd, idle) here_tag(id)
                 printf "%s\t%s\t%s\n", id, path, line
             }'
 }
