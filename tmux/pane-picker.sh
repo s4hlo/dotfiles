@@ -15,17 +15,19 @@ self=$(readlink -f "$0")
 list() {
   local now
   now=$(date +%s)
-  declare -A root info
+  declare -A root info prs
   tmux list-panes -a -F '#{pane_id}	#{pane_current_path}	#{window_index}.#{pane_index}	#{session_name}	#{pane_current_command}	#{window_activity}	#{?@prr,#{@prr},-}	#{pane_title}' |
     {
       while IFS=$'\t' read -r id path wp sess cmd act pr title; do
         [ -n "${root[$path]+x}" ] || root[$path]=$(project_root "$path")
         r=${root[$path]}
         [ -n "${info[$r]+x}" ] || info[$r]=$(git_info_cached "$r")
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-          "${r##*/}" "$r" "${info[$r]}" "$sess" "$wp" "$id" "$path" "$cmd" "$((now - act))" "$pr" "$title"
+        [ "$pr" = - ] || [ -n "${prs[$pr]+x}" ] || prs[$pr]=$(pr_info_cached "$pr")
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+          "${r##*/}" "$r" "${info[$r]}" "$sess" "$wp" "$id" "$path" "$cmd" "$((now - act))" "$pr" "${prs[$pr]}" "$title"
       done
       git_cache_refresh "${!info[@]}"
+      pr_cache_refresh "${!prs[@]}"
     } |
     sort -t $'\t' -k1,1 -k2,2 -k4,4 -k5,5V |
     pane_awk '
@@ -35,8 +37,21 @@ list() {
                 i = index(substr(LABEL, from + 1), text)
                 if (i) LABEL = substr(LABEL, 1, from + i - 1) "\033[38;2;122;162;247m" text R substr(LABEL, from + i + length(text))
             }
+            # pr_info ("state,review,ci") as "✓ approved": ci mark, then the review
+            # decision; merged/closed alone. Empty when unknown.
+            function pr_badge(s,    f, out) {
+                if (split(s, f, ",") < 3) return ""
+                if (f[1] == "MERGED") return "\033[38;2;187;154;247mmerged" R
+                if (f[1] == "CLOSED") return DIM "closed" R
+                if (f[3] == "pass") out = "\033[38;2;158;206;106m✓" R
+                else if (f[3] == "fail") out = "\033[38;2;247;118;142m✗" R
+                else if (f[3] == "pending") out = "\033[38;2;224;175;104m●" R
+                if (f[2] == "APPROVED") out = out (out != "" ? " " : "") "\033[38;2;158;206;106mapproved" R
+                else if (f[2] == "CHANGES_REQUESTED") out = out (out != "" ? " " : "") "\033[38;2;247;118;142mchanges" R
+                return out
+            }
             {
-                name = $1; root = $2; git = $3; sess = $4; wp = $5; id = $6; path = $7; cmd = $8; idle = $9; pr = $10; title = $11
+                name = $1; root = $2; git = $3; sess = $4; wp = $5; id = $6; path = $7; cmd = $8; idle = $9; pr = $10; prinfo = $11; title = $12
                 if (root != last) {
                     h = "\033[1m" name R
                     if (git != "") h = h " on " git
@@ -64,6 +79,7 @@ list() {
                 sub_dir = (path != root && index(path, root "/") == 1) ? substr(path, length(root) + 2) : ""
                 line = "  " MARK " " (sessions > 1 ? DIM sess ":" R : "") wp "  " ICON "  " LABEL
                 if (sub_dir != "") line = line "  " DIM sub_dir R
+                if (pr_url != "" && (badge = pr_badge(prinfo)) != "") line = line "  " badge
                 line = line "  " pane_age(id, cmd, idle) here_tag(id)
                 printf "%s\t%s\t%s\t%s\t%s\n", id, path, line, pr_url, card_url
             }' -v sessions="$(tmux list-sessions | wc -l)"

@@ -58,6 +58,51 @@ git_cache_refresh() {
   ) 9>"$git_cache/.lock" </dev/null >/dev/null 2>&1 &
 }
 
+# PR status for panes opened by prr (@prr = "owner/repo#number"), cached like git:
+# pickers only read the cache; the refresh runs in the background and calls gh
+# only when the cached value is older than 1 minute (30 once merged/closed),
+# so an open picker makes at most one gh call per PR per minute.
+pr_cache=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-pickers/pr
+
+# pr_info OWNER/REPO#N: "state,reviewDecision,ci" e.g. "OPEN,APPROVED,pass"
+# (ci: pass, fail, pending or empty when the PR has no checks)
+pr_info() {
+  gh pr view "${1#*#}" --repo "${1%%#*}" --json state,reviewDecision,statusCheckRollup --jq '
+    [.statusCheckRollup[]? | if .__typename == "StatusContext" then .state
+                             elif .status != "COMPLETED" then "PENDING" else .conclusion end] as $c
+    | [.state, (.reviewDecision // ""),
+       (if ($c | length) == 0 then ""
+        elif any($c[]; IN("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE")) then "fail"
+        elif any($c[]; IN("PENDING", "EXPECTED")) then "pending"
+        else "pass" end)]
+    | join(",")' 2>/dev/null
+}
+
+# pr_info_cached REPO#N: last known pr_info, empty the first time
+pr_info_cached() {
+  local f="$pr_cache/${1//\//%}"
+  [ -f "$f" ] && printf '%s' "$(<"$f")"
+}
+
+# pr_cache_refresh REPO#N...: refetch the stale ones in the background, in
+# parallel; skipped when a refresh is still running
+pr_cache_refresh() {
+  [ $# -gt 0 ] || return
+  mkdir -p "$pr_cache"
+  (
+    flock -n 9 || exit
+    for k in "$@"; do
+      f="$pr_cache/${k//\//%}"
+      ttl=1
+      [ -s "$f" ] && [[ $(<"$f") != OPEN* ]] && ttl=30
+      [ -n "$(find "$f" -mmin -$ttl 2>/dev/null)" ] && continue
+      # on failure only touch the file, so it is retried after the ttl, not every reload
+      { out=$(pr_info "$k") && printf '%s\n' "$out" >"$f.tmp" && mv "$f.tmp" "$f" || touch "$f"; } &
+    done
+    wait
+  ) 9>"$pr_cache/.lock" </dev/null >/dev/null 2>&1 &
+}
+
 # Git repo root of dir $1, or $1 itself outside a repo.
 project_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$1"; }
 
