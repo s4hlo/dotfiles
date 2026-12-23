@@ -52,8 +52,9 @@ list() {
                     card_url = "https://tarken.atlassian.net/browse/" card
                     highlight(card)
                 }
-                if (cmd == "claude" && split(pr, p, "#") == 2) {
-                    pr_url = "https://github.com/tarkenag/" p[1] "/pull/" p[2]
+                # @prr is "owner/repo#N"
+                if (cmd == "claude" && split(pr, p, "#") == 2 && index(p[1], "/")) {
+                    pr_url = "https://github.com/" p[1] "/pull/" p[2]
                     highlight(p[2])
                 }
                 # release branches stand out: "release" in soft red
