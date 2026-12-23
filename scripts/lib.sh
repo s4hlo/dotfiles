@@ -29,6 +29,7 @@ link_common() {
     link "$d/.bashrc" ~/.bashrc
     link "$d/.tmux.conf" ~/.tmux.conf
     link "$d/.zshrc" ~/.zshrc
+    link "$d/bin/prr" ~/.local/bin/prr
     link "$d/bat" ~/.config/bat
     link "$d/btop" ~/.config/btop
     link "$d/gh" ~/.config/gh

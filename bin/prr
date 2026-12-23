@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# prr            pick PRs that request your review directly (TAB marks several)
+# prr --all      list all of those, ask, then open every one not open yet
+# prr --team     pick, including PRs requested through your teams
+# prr <pr-url>…  open those PRs directly
+# Each PR gets its own Claude chat; PRs by the same person share a window, side by side.
+set -euo pipefail
+
+REPOS_DIR="${PRR_REPOS_DIR:-$HOME/dev/tarken}"
+DEFAULT_PROMPT='{url} revisa esse PR pfv' # placeholders: {number} {url}
+PROMPT="${PRR_PROMPT:-$DEFAULT_PROMPT}"
+CLAUDE="${PRR_CLAUDE:-claude}"
+CHAT_LANGUAGE="${PRR_LANGUAGE:-portuguese}"
+ICON="${PRR_ICON-$'\uf407 '}" # nf-oct-git_pull_request
+
+[ -n "${TMUX:-}" ] || { echo "prr: run it inside tmux" >&2; exit 1; }
+
+declare -A WIN_OF COUNT_OF
+
+# Pane already holding this PR: opened by prr (@prr), or a Claude chat with the number in its title.
+find_pane() {
+	local repo=$1 number=$2 dir=$3 id tag cmd path title
+	while IFS='|' read -r id tag cmd path title; do
+		[ "$cmd" = claude ] || continue
+		if [ "$tag" = "$repo#$number" ] || { [ "$path" = "$dir" ] && [[ $title =~ (^|[^0-9])$number([^0-9]|$) ]]; }; then
+			echo "$id"; return
+		fi
+	done < <(tmux list-panes -s -F '#{pane_id}|#{@prr}|#{pane_current_command}|#{pane_current_path}|#{pane_title}')
+}
+
+# "Miguel Guima", "MiguelFGuima" and "miguel-guima" all become "miguel".
+short_name() {
+	iconv -f utf-8 -t ascii//TRANSLIT <<<"$1" | sed -E 's/[ -].*//; s/([a-z])[A-Z].*/\1/' | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_'
+}
+
+# PR number, plus the full branch when it follows <type>/<CODE-123>/<description>.
+# Unusual characters are dropped: tmux expands #(...) in window names.
+pr_label() {
+	if [[ $1 =~ /[A-Za-z]+-[0-9]+(/|$) ]]; then echo "$2-${1//[^A-Za-z0-9._\/-]/}"; else echo "$2"; fi
+}
+
+open_pr() {
+	local url=$1 branch=$2 person=$3 repo number dir short name prompt cmd pane win
+	if [[ ! $url =~ ^https://github\.com/[^/]+/([A-Za-z0-9._-]+)/pull/([0-9]+) ]]; then
+		echo "prr: invalid PR url: $url" >&2; return 1
+	fi
+	repo=${BASH_REMATCH[1]} number=${BASH_REMATCH[2]}
+	dir="$REPOS_DIR/$repo"
+	[ -d "$dir" ] || { echo "prr: $repo is not cloned in $REPOS_DIR" >&2; return 1; }
+
+	pane=$(find_pane "$repo" "$number" "$dir")
+	if [ -n "$pane" ]; then
+		tmux select-window -t "$pane"; tmux select-pane -t "$pane"
+		echo "already open: $repo #$number"; return
+	fi
+
+	short=$(short_name "$person")
+	name="$ICON$short-$(pr_label "$branch" "$number")"
+	prompt=${PROMPT//"{number}"/$number}
+	prompt=${prompt//"{url}"/$url}
+	cmd=$(printf "%q --settings '{\"language\":\"%s\"}' -n %q %q" "$CLAUDE" "$CHAT_LANGUAGE" "$name" "$prompt")
+
+	win=${WIN_OF[$person]:-}
+	if [ -z "$win" ]; then
+		IFS='|' read -r win pane < <(tmux new-window -P -F '#{window_id}|#{pane_id}' -n "$name" -c "$dir")
+		WIN_OF[$person]=$win COUNT_OF[$person]=1
+	else
+		pane=$(tmux split-window -h -P -F '#{pane_id}' -t "$win" -c "$dir")
+		COUNT_OF[$person]=$((COUNT_OF[$person] + 1))
+		if [ "${COUNT_OF[$person]}" -le 2 ]; then
+			tmux select-layout -t "$win" even-horizontal
+		else
+			tmux select-layout -t "$win" tiled
+		fi
+		tmux rename-window -t "$win" "$ICON$short"
+	fi
+	tmux set-option -p -t "$pane" @prr "$repo#$number"
+	# Typed into a normal shell, so leaving Claude goes back to it.
+	tmux send-keys -t "$pane" -l "$cmd"
+	tmux send-keys -t "$pane" Enter
+	echo "opened: $name ($repo)"
+}
+
+scope=user-review-requested all=
+case "${1:-}" in
+	--all) all=1; shift ;;
+	--team) scope=review-requested; shift ;;
+	-*) echo "usage: prr [--all | --team | <pr-url>...]" >&2; exit 2 ;;
+esac
+
+if [ $# -gt 0 ]; then
+	for url in "$@"; do
+		[[ $url =~ ^(https://github\.com/[^/]+/[^/]+/pull/[0-9]+) ]] && url=${BASH_REMATCH[1]} # drop /changes, /files…
+		info=$(gh pr view "$url" --json author,headRefName \
+			--jq '[.headRefName, (.author | if (.name // "") == "" then .login else .name end)] | @tsv')
+		open_pr "$url" "${info%%$'\t'*}" "${info#*$'\t'}" || true
+	done
+	exit
+fi
+
+prs=$(gh api graphql --paginate -f q="is:pr is:open archived:false $scope:@me sort:updated-desc" -f query='
+	query($q: String!, $endCursor: String) {
+		search(query: $q, type: ISSUE, first: 50, after: $endCursor) {
+			pageInfo { hasNextPage endCursor }
+			nodes { ... on PullRequest { url number title headRefName repository { name } author { login ... on User { name } } } }
+		}
+	}' --jq '.data.search.nodes[] | [.url, .headRefName, (.author | if (.name // "") == "" then (.login // "ghost") else .name end), .repository.name, .number, .title] | @tsv')
+[ -n "$prs" ] || { echo "No PRs awaiting your review (prr --team includes team requests)."; exit; }
+
+if [ -n "$all" ]; then
+	picked=
+	while IFS=$'\t' read -r url branch person repo number title; do
+		mark='  open'
+		if [ -n "$(find_pane "$repo" "$number" "$REPOS_DIR/$repo")" ]; then
+			mark='  skip (already open)'
+		elif [ ! -d "$REPOS_DIR/$repo" ]; then
+			mark='  skip (not cloned)'
+		else
+			picked+="$url"$'\t'"$branch"$'\t'"$person"$'\n'
+		fi
+		printf '%-22s %s #%s  %s  %s\n' "$mark" "$repo" "$number" "$(short_name "$person")" "$title"
+	done <<<"$prs"
+	picked=${picked%$'\n'}
+	[ -n "$picked" ] || { echo "Nothing to open."; exit; }
+	read -rp "Open and review these $(wc -l <<<"$picked")? [y/N] " answer || exit 0
+	[[ $answer == [yYsS] ]] || { echo "Nothing opened."; exit; }
+else
+	picked=$(fzf --multi --layout=reverse --delimiter='\t' --with-nth=3.. --header='TAB marks, ENTER opens' \
+	--preview='gh pr view {1} --json title,additions,deletions,changedFiles,headRefName,baseRefName,body --jq "\"\(.title)\n\(.headRefName) -> \(.baseRefName)\n+\(.additions) -\(.deletions), \(.changedFiles) files\n\n\(.body)\""' \
+	--preview-window='down,50%,wrap' <<<"$prs") || exit 0
+fi
+while IFS=$'\t' read -r url branch person _; do open_pr "$url" "$branch" "$person" || true; done <<<"$picked"
