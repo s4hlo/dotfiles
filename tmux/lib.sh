@@ -103,6 +103,49 @@ pr_cache_refresh() {
   ) 9>"$pr_cache/.lock" </dev/null >/dev/null 2>&1 &
 }
 
+# PRs found by a GitHub search, listed by the pane picker. One request gets all
+# that is shown (list and preview), cached as JSON and refreshed like pr_cache.
+my_prs_query=${MY_PRS_QUERY:-'is:pr involves:@me state:open archived:false sort:updated-desc'}
+my_prs_cache=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-pickers/my-prs.json
+
+# my_prs_cached: "@pr<TAB>owner/repo#N<TAB>pr_info<TAB>title<TAB>url" per PR
+my_prs_cached() {
+  [ -s "$my_prs_cache" ] || return 0
+  jq -r '.[] | ["@pr", .key, .info, (.title | gsub("[[:cntrl:]]"; " ")), .url] | @tsv' "$my_prs_cache" 2>/dev/null
+}
+
+# my_pr_preview OWNER/REPO#N: branches, diff size and description, from the cache
+my_pr_preview() {
+  jq -r --arg k "$1" '.[] | select(.key == $k)
+    | "\(.title)\n\(.author)  \(.head) -> \(.base)\n+\(.additions) -\(.deletions), \(.files) files\n\n\(.body)"
+    | split("\n") | map(gsub("[[:cntrl:]]"; "")) | join("\n")' "$my_prs_cache" 2>/dev/null
+}
+
+# my_prs_refresh: search again in the background when the cache is older than 1 minute
+my_prs_refresh() {
+  mkdir -p "${my_prs_cache%/*}"
+  (
+    flock -n 9 || exit
+    [ -n "$(find "$my_prs_cache" -mmin -1 2>/dev/null)" ] && exit
+    gh api graphql -f q="$my_prs_query" -f query='
+      query($q: String!) {
+        search(query: $q, type: ISSUE, first: 50) {
+          nodes { ... on PullRequest {
+            url number title body state reviewDecision headRefName baseRefName
+            additions deletions changedFiles author { login } repository { nameWithOwner }
+            commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+          } }
+        }
+      }' --jq '[.data.search.nodes[] | {
+        key: "\(.repository.nameWithOwner)#\(.number)", url, title, body, additions, deletions,
+        files: .changedFiles, head: .headRefName, base: .baseRefName, author: (.author.login // "ghost"),
+        info: ([.state, (.reviewDecision // ""),
+          ((.commits.nodes[0].commit.statusCheckRollup.state // "") as $s
+            | {SUCCESS: "pass", FAILURE: "fail", ERROR: "fail", PENDING: "pending", EXPECTED: "pending"}[$s] // "")] | join(","))
+      }]' >"$my_prs_cache.tmp" && mv "$my_prs_cache.tmp" "$my_prs_cache" || touch "$my_prs_cache"
+  ) 9>"$my_prs_cache.lock" </dev/null >/dev/null 2>&1 &
+}
+
 # Git repo root of dir $1, or $1 itself outside a repo.
 project_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$1"; }
 
@@ -182,6 +225,19 @@ _pane_awk_lib='
             LABEL = cmd
             MARK = shell ? " " : DIM middot R
         }
+    }
+    # pr_info ("state,review,ci") as "✓ approved": ci mark, then the review
+    # decision; merged/closed alone. Empty when unknown.
+    function pr_badge(s,    f, out) {
+        if (split(s, f, ",") < 3) return ""
+        if (f[1] == "MERGED") return "\033[38;2;187;154;247mmerged" R
+        if (f[1] == "CLOSED") return DIM "closed" R
+        if (f[3] == "pass") out = "\033[38;2;158;206;106m✓" R
+        else if (f[3] == "fail") out = "\033[38;2;247;118;142m✗" R
+        else if (f[3] == "pending") out = "\033[38;2;224;175;104m●" R
+        if (f[2] == "APPROVED") out = out (out != "" ? " " : "") "\033[38;2;158;206;106mapproved" R
+        else if (f[2] == "CHANGES_REQUESTED") out = out (out != "" ? " " : "") "\033[38;2;247;118;142mchanges" R
+        return out
     }
     # "  ◂ here" when pane id is the focused one
     function here_tag(id) { return id == CUR ? "  \033[36m" here " here" R : "" }

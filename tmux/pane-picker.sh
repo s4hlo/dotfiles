@@ -4,13 +4,23 @@
 #   pane-picker.sh                    open the picker
 #   pane-picker.sh --list             print the list (fzf reloads it)
 #   pane-picker.sh --on-load DIR Q    fzf load hook (see picker_dispatch in lib.sh)
+#   pane-picker.sh --preview ID       preview of a list item
 #   pane-picker.sh --open URL         open URL in the browser (nothing when empty)
 # Each list line is "pane_id<TAB>dir<TAB>display<TAB>pr_url<TAB>card_url"; project
 # headers have an empty pane_id, so pane actions on them do nothing. The PR comes
 # from the @prr pane option set by prr, the Jira card from a code in the title.
+# The last group, "My PRs", has the PRs of my_prs_query (lib.sh) with no chat open;
+# their id is "pr:owner/repo#N" and enter opens them with prr.
 
 self=$(readlink -f "$0")
 . "${self%/*}/lib.sh"
+
+# divider ICON TEXT: "─── ICON TEXT ─────", the title of a section of the list;
+# not a bold name, so it does not read as one more project
+divider() {
+  printf '\033[90m───\033[0m \033[38;2;122;162;247m%s %s\033[0m \033[90m%s\033[0m' "$1" "$2" \
+    "$(printf '─%.0s' {1..40})"
+}
 
 list() {
   local now
@@ -30,6 +40,11 @@ list() {
       pr_cache_refresh "${!prs[@]}"
     } |
     sort -t $'\t' -k1,1 -k2,2 -k4,4 -k5,5V |
+    {
+      cat
+      my_prs_cached
+      my_prs_refresh
+    } |
     pane_awk '
             # colors text, where it is in LABEL, in the blue of the PR icon
             function highlight(text,    from, i) {
@@ -37,18 +52,15 @@ list() {
                 i = index(substr(LABEL, from + 1), text)
                 if (i) LABEL = substr(LABEL, 1, from + i - 1) "\033[38;2;122;162;247m" text R substr(LABEL, from + i + length(text))
             }
-            # pr_info ("state,review,ci") as "✓ approved": ci mark, then the review
-            # decision; merged/closed alone. Empty when unknown.
-            function pr_badge(s,    f, out) {
-                if (split(s, f, ",") < 3) return ""
-                if (f[1] == "MERGED") return "\033[38;2;187;154;247mmerged" R
-                if (f[1] == "CLOSED") return DIM "closed" R
-                if (f[3] == "pass") out = "\033[38;2;158;206;106m✓" R
-                else if (f[3] == "fail") out = "\033[38;2;247;118;142m✗" R
-                else if (f[3] == "pending") out = "\033[38;2;224;175;104m●" R
-                if (f[2] == "APPROVED") out = out (out != "" ? " " : "") "\033[38;2;158;206;106mapproved" R
-                else if (f[2] == "CHANGES_REQUESTED") out = out (out != "" ? " " : "") "\033[38;2;247;118;142mchanges" R
-                return out
+            # PRs come after all panes, so those with a chat open are known by now
+            $1 == "@pr" && NF == 5 {
+                if ($2 in chat) next
+                if (!my_prs++) printf "\t\t%s\n", my_prs_divider
+                key = $2; sub(/^[^\/]*\//, "", key); sub(/#/, " \033[38;2;122;162;247m#", key)
+                card_url = match($4, /[A-Z][A-Z]+-[0-9][0-9]+/) ? "https://tarken.atlassian.net/browse/" substr($4, RSTART, RLENGTH) : ""
+                badge = pr_badge($3) # before the title, which may be cut
+                printf "pr:%s\t\t    %s%s  %s%s\t%s\t%s\n", $2, key, R, (badge != "" ? badge "  " : ""), $4, $5, card_url
+                next
             }
             {
                 name = $1; root = $2; git = $3; sess = $4; wp = $5; id = $6; path = $7; cmd = $8; idle = $9; pr = $10; prinfo = $11; title = $12
@@ -70,6 +82,7 @@ list() {
                 # @prr is "owner/repo#N"
                 if (cmd == "claude" && split(pr, p, "#") == 2 && index(p[1], "/")) {
                     pr_url = "https://github.com/" p[1] "/pull/" p[2]
+                    chat[pr] = 1
                     highlight(p[2])
                 }
                 # release branches stand out: "release" in soft red
@@ -82,7 +95,7 @@ list() {
                 if (pr_url != "" && (badge = pr_badge(prinfo)) != "") line = line "  " badge
                 line = line "  " pane_age(id, cmd, idle) here_tag(id)
                 printf "%s\t%s\t%s\t%s\t%s\n", id, path, line, pr_url, card_url
-            }' -v sessions="$(tmux list-sessions | wc -l)"
+            }' -v sessions="$(tmux list-sessions | wc -l)" -v my_prs_divider="$(divider $'\uf407' 'My PRs')"
 }
 
 # --jump LIST N DIR: fzf action moving from item N (0-based) to the first
@@ -103,6 +116,14 @@ if [ "$1" = --open ]; then
   exit 0
 fi
 
+if [ "$1" = --preview ]; then
+  case $2 in
+  pr:*) my_pr_preview "${2#pr:}" ;;
+  %*) tmux capture-pane -ep -t "$2" ;;
+  esac
+  exit
+fi
+
 picker_dispatch "$@"
 # start on the pane that was focused when the picker opened
 picker_init "$(tmux display -p '#{pane_id}')"
@@ -112,18 +133,25 @@ skip_down="transform([ -z {1} ] && echo down || :)"
 skip_up="transform([ -z {1} ] && { [ {n} = 0 ] && echo down || echo up; } || :)"
 
 sel=$(
-  picker_fzf --with-nth 3 \
+  picker_fzf --with-nth 3 --header "$(divider $'\uf2d0' Panes)" \
     --footer 'enter go · J/K next/prev project · / search · p open PR · c open card · x kill · r rename window · n new window here · q quit' \
     --bind "j:down+$skip_down,k:up+$skip_up,g:first+$skip_down,G:last,q:abort" \
     --bind "J:transform('$self' --jump '$picker_dir/list' {n} 1),K:transform('$self' --jump '$picker_dir/list' {n} -1)" \
     --bind '/:show-input+unbind(j,k,J,K,g,G,q,p,c,x,r,n,/)' \
     --bind "p:execute-silent('$self' --open {4}),c:execute-silent('$self' --open {5})" \
-    --bind "x:execute([ -n {1} ] && { printf 'kill this pane? [y/N] '; read -rn1 a; [ \"\$a\" = y ] && tmux kill-pane -t {1}; })+$reload" \
-    --bind "r:execute([ -n {1} ] && { read -rp 'window name: ' n && [ -n \"\$n\" ] && tmux rename-window -t {1} \"\$n\"; })+$reload" \
-    --bind 'n:execute-silent(tmux new-window -c {2})+abort' \
-    --preview '[ -n {1} ] && tmux capture-pane -ep -t {1}'
+    --bind "x:execute([[ {1} = %* ]] && { printf 'kill this pane? [y/N] '; read -rn1 a; [ \"\$a\" = y ] && tmux kill-pane -t {1}; })+$reload" \
+    --bind "r:execute([[ {1} = %* ]] && { read -rp 'window name: ' n && [ -n \"\$n\" ] && tmux rename-window -t {1} \"\$n\"; })+$reload" \
+    --bind 'n:transform([ -n {2} ] && tmux new-window -c {2} && echo abort)' \
+    --preview "'$self' --preview {1}"
 )
 
 id=${sel%%$'\t'*}
 [ -n "$id" ] || exit 0
+if [[ $id == pr:* ]]; then
+  url=$(cut -f4 <<<"$sel")
+  # the popup closes right after, so what prr says (e.g. repo not cloned) goes to the status line
+  msg=$("${self%/*}/../bin/prr" "$url" 2>&1) || msg="${msg:-prr failed}"
+  tmux display-message -d 4000 -l "${msg##*$'\n'}"
+  exit
+fi
 tmux switch-client -t "$id" \; select-window -t "$id" \; select-pane -t "$id"
