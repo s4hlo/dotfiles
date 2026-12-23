@@ -95,7 +95,7 @@ pane_awk() {
     -v status="$(claude_status | tr ' \n' '= ')" \
     -v i_claude=$'\U000f0b79 ' -v i_nvim=$'' -v i_term=$'' \
     -v dot=$'●' -v ring=$'○' -v here=$'◂' -v middot=$'·' \
-    -v i_msg=$'\U000f0361' -v i_win=$'\uf2d0' \
+    -v i_pr=$'\uf407' -v i_msg=$'\U000f0361' -v i_win=$'\uf2d0' \
     "$@" "$_pane_awk_lib$prog"
 }
 
@@ -112,14 +112,14 @@ _pane_awk_lib='
         if (s < 86400) return int(s / 3600) "h"
         return int(s / 86400) "d"
     }
-    # "<message icon> 3h  <window icon> 5m": time since the last message of the claude chat in pane
-    # id, orange after 8 hours, then since the last tmux activity in its window (idle
-    # seconds). Other panes, or chats with no known time, only get the latter.
-    function pane_age(id, cmd, idle,    s, win) {
-        win = DIM i_win " " age(idle) R
-        if (cmd != "claude" || !since[id]) return win
+    # Claude chats: "<message icon> 3h", time since the last message, orange after
+    # 8 hours, empty when unknown. Other panes: "<window icon> 5m", time since the
+    # last tmux activity in their window (idle seconds).
+    function pane_age(id, cmd, idle,    s) {
+        if (cmd != "claude") return DIM i_win " " age(idle) R
+        if (!since[id]) return ""
         s = now - since[id]; if (s < 0) s = 0
-        return (s >= 28800 ? "\033[38;5;208m" : DIM) i_msg " " age(s) R "  " win
+        return (s >= 28800 ? "\033[38;5;208m" : DIM) i_msg " " age(s) R
     }
     # Sets MARK, ICON and LABEL for pane id/cmd/title. Claude titles itself
     # "<glyph> <chat name>"; its mark is ● working, ○ waiting for you.
@@ -127,7 +127,9 @@ _pane_awk_lib='
     function pane_parts(id, cmd, title,    shell) {
         if (cmd == "claude") {
             ICON = "\033[38;5;208m" i_claude R
-            LABEL = title; sub(/^[^[:alnum:]]+ /, "", LABEL)
+            LABEL = title; sub(/^[^[:alnum:] ]+ /, "", LABEL)
+            # PR review chats (opened by prr) start with the PR icon: blue
+            if (index(LABEL, i_pr) == 1) LABEL = "\033[38;2;122;162;247m" i_pr R substr(LABEL, length(i_pr) + 1)
             MARK = st[id] == "busy" ? "\033[32m" dot R : st[id] == "idle" ? "\033[33m" ring R : DIM "?" R
         } else {
             shell = cmd ~ /^-?(ba|z|fi|da)?sh$/
