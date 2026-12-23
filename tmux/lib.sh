@@ -65,12 +65,12 @@ git_cache_refresh() {
 pr_cache=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-pickers/pr
 
 # pr_info OWNER/REPO#N: "state,reviewDecision,ci" e.g. "OPEN,APPROVED,pass"
-# (ci: pass, fail, pending or empty when the PR has no checks)
+# (state is DRAFT for open drafts; ci: pass, fail, pending or empty when the PR has no checks)
 pr_info() {
-  gh pr view "${1#*#}" --repo "${1%%#*}" --json state,reviewDecision,statusCheckRollup --jq '
+  gh pr view "${1#*#}" --repo "${1%%#*}" --json state,isDraft,reviewDecision,statusCheckRollup --jq '
     [.statusCheckRollup[]? | if .__typename == "StatusContext" then .state
                              elif .status != "COMPLETED" then "PENDING" else .conclusion end] as $c
-    | [.state, (.reviewDecision // ""),
+    | [(if .state == "OPEN" and .isDraft then "DRAFT" else .state end), (.reviewDecision // ""),
        (if ($c | length) == 0 then ""
         elif any($c[]; IN("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE")) then "fail"
         elif any($c[]; IN("PENDING", "EXPECTED")) then "pending"
@@ -94,7 +94,7 @@ pr_cache_refresh() {
     for k in "$@"; do
       f="$pr_cache/${k//\//%}"
       ttl=1
-      [ -s "$f" ] && [[ $(<"$f") != OPEN* ]] && ttl=30
+      [ -s "$f" ] && [[ $(<"$f") =~ ^(MERGED|CLOSED) ]] && ttl=30
       [ -n "$(find "$f" -mmin -$ttl 2>/dev/null)" ] && continue
       # on failure only touch the file, so it is retried after the ttl, not every reload
       { out=$(pr_info "$k") && printf '%s\n' "$out" >"$f.tmp" && mv "$f.tmp" "$f" || touch "$f"; } &
@@ -131,7 +131,7 @@ my_prs_refresh() {
       query($q: String!) {
         search(query: $q, type: ISSUE, first: 50) {
           nodes { ... on PullRequest {
-            url number title body state reviewDecision headRefName baseRefName
+            url number title body state isDraft reviewDecision headRefName baseRefName
             additions deletions changedFiles author { login } repository { nameWithOwner }
             commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
           } }
@@ -139,7 +139,7 @@ my_prs_refresh() {
       }' --jq '[.data.search.nodes[] | {
         key: "\(.repository.nameWithOwner)#\(.number)", url, title, body, additions, deletions,
         files: .changedFiles, head: .headRefName, base: .baseRefName, author: (.author.login // "ghost"),
-        info: ([.state, (.reviewDecision // ""),
+        info: ([(if .state == "OPEN" and .isDraft then "DRAFT" else .state end), (.reviewDecision // ""),
           ((.commits.nodes[0].commit.statusCheckRollup.state // "") as $s
             | {SUCCESS: "pass", FAILURE: "fail", ERROR: "fail", PENDING: "pending", EXPECTED: "pending"}[$s] // "")] | join(","))
       }]' >"$my_prs_cache.tmp" && mv "$my_prs_cache.tmp" "$my_prs_cache" || touch "$my_prs_cache"
@@ -184,6 +184,7 @@ pane_awk() {
     -v i_claude=$'\U000f0b79 ' -v i_nvim=$'' -v i_term=$'' \
     -v dot=$'●' -v ring=$'○' -v here=$'◂' -v middot=$'·' \
     -v i_pr=$'\uf407' -v i_msg=$'\U000f0361' -v i_win=$'\uf2d0' \
+    -v i_merged=$'\uf419' -v i_closed=$'\uf4dc' -v i_draft=$'\uf4dd' -v i_changes=$'\uf41f' \
     "$@" "$_pane_awk_lib$prog"
 }
 
@@ -216,8 +217,6 @@ _pane_awk_lib='
         if (cmd == "claude") {
             ICON = "\033[38;5;208m" i_claude R
             LABEL = title; sub(/^[^[:alnum:] ]+ /, "", LABEL)
-            # PR review chats (opened by prr) start with the PR icon: blue
-            if (index(LABEL, i_pr) == 1) LABEL = "\033[38;2;122;162;247m" i_pr R substr(LABEL, length(i_pr) + 1)
             MARK = st[id] == "busy" ? "\033[32m" dot R : st[id] == "idle" ? "\033[33m" ring R : DIM "?" R
         } else {
             shell = cmd ~ /^-?(ba|z|fi|da)?sh$/
@@ -226,17 +225,18 @@ _pane_awk_lib='
             MARK = shell ? " " : DIM middot R
         }
     }
-    # pr_info ("state,review,ci") as "✓ approved": ci mark, then the review
-    # decision; merged/closed alone. Empty when unknown.
+    # pr_info ("state,review,ci") as "● ✓": ci dot (green, red, yellow), then the review
+    # decision (check: approved, orange balloon: changes requested); merged/closed: only their icon; drafts: their icon first. Empty when unknown.
     function pr_badge(s,    f, out) {
         if (split(s, f, ",") < 3) return ""
-        if (f[1] == "MERGED") return "\033[38;2;187;154;247mmerged" R
-        if (f[1] == "CLOSED") return DIM "closed" R
-        if (f[3] == "pass") out = "\033[38;2;158;206;106m✓" R
-        else if (f[3] == "fail") out = "\033[38;2;247;118;142m✗" R
-        else if (f[3] == "pending") out = "\033[38;2;224;175;104m●" R
-        if (f[2] == "APPROVED") out = out (out != "" ? " " : "") "\033[38;2;158;206;106mapproved" R
-        else if (f[2] == "CHANGES_REQUESTED") out = out (out != "" ? " " : "") "\033[38;2;247;118;142mchanges" R
+        if (f[1] == "MERGED") return "\033[38;2;187;154;247m" i_merged R
+        if (f[1] == "CLOSED") return "\033[38;2;247;118;142m" i_closed R
+        if (f[3] == "pass") out = "\033[38;2;158;206;106m" dot R
+        else if (f[3] == "fail") out = "\033[38;2;247;118;142m" dot R
+        else if (f[3] == "pending") out = "\033[38;2;224;175;104m" dot R
+        if (f[2] == "APPROVED") out = out (out != "" ? " " : "") "\033[38;2;158;206;106m✓" R
+        else if (f[2] == "CHANGES_REQUESTED") out = out (out != "" ? " " : "") "\033[38;2;255;158;100m" i_changes R
+        if (f[1] == "DRAFT") out = DIM i_draft R (out != "" ? " " : "") out
         return out
     }
     # "  ◂ here" when pane id is the focused one

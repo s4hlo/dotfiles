@@ -11,7 +11,6 @@ DEFAULT_PROMPT='{url} revisa esse PR pfv' # placeholders: {number} {url}
 PROMPT="${PRR_PROMPT:-$DEFAULT_PROMPT}"
 CLAUDE="${PRR_CLAUDE:-claude}"
 CHAT_LANGUAGE="${PRR_LANGUAGE:-portuguese}"
-ICON="${PRR_ICON-$'\uf407 '}" # nf-oct-git_pull_request
 
 [ -n "${TMUX:-}" ] || { echo "prr: run it inside tmux" >&2; exit 1; }
 
@@ -68,7 +67,7 @@ open_pr() {
 	fi
 
 	short=$(short_name "$person")
-	name="$ICON$short-$(pr_label "$branch" "$number")"
+	name="$short-$(pr_label "$branch" "$number")"
 	prompt=${PROMPT//"{number}"/$number}
 	prompt=${prompt//"{url}"/$url}
 	cmd=$(printf "%q --settings '{\"language\":\"%s\"}' -n %q %q" "$CLAUDE" "$CHAT_LANGUAGE" "$name" "$prompt")
@@ -85,7 +84,7 @@ open_pr() {
 		else
 			tmux select-layout -t "$win" tiled
 		fi
-		tmux rename-window -t "$win" "$ICON$short"
+		tmux rename-window -t "$win" "$short"
 	fi
 	tmux set-option -p -t "$pane" @prr "$owner/$repo#$number"
 	# Typed into a normal shell, so leaving Claude goes back to it.

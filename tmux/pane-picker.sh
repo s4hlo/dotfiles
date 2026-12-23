@@ -46,11 +46,10 @@ list() {
       my_prs_refresh
     } |
     pane_awk '
-            # colors text, where it is in LABEL, in the blue of the PR icon
-            function highlight(text,    from, i) {
-                from = index(LABEL, R) # skip the colored PR icon
-                i = index(substr(LABEL, from + 1), text)
-                if (i) LABEL = substr(LABEL, 1, from + i - 1) "\033[38;2;122;162;247m" text R substr(LABEL, from + i + length(text))
+            # colors text, where it is in LABEL, in blue
+            function highlight(text,    i) {
+                i = index(LABEL, text)
+                if (i) LABEL = substr(LABEL, 1, i - 1) "\033[38;2;122;162;247m" text R substr(LABEL, i + length(text))
             }
             # PRs come after all panes, so those with a chat open are known by now
             $1 == "@pr" && NF == 5 {
@@ -73,17 +72,17 @@ list() {
                 }
                 pane_parts(id, cmd, title)
                 pr_url = card_url = ""
-                # card first: it comes after the PR number, and highlight adds an R that the next call would skip to
-                if (cmd == "claude" && match(title, /[A-Z][A-Z]+-[0-9][0-9]+/)) {
-                    card = substr(title, RSTART, RLENGTH)
-                    card_url = "https://tarken.atlassian.net/browse/" card
-                    highlight(card)
-                }
                 # @prr is "owner/repo#N"
                 if (cmd == "claude" && split(pr, p, "#") == 2 && index(p[1], "/")) {
                     pr_url = "https://github.com/" p[1] "/pull/" p[2]
                     chat[pr] = 1
                     highlight(p[2])
+                }
+                # after the PR number, which could otherwise match the digits of a color code
+                if (cmd == "claude" && match(title, /[A-Z][A-Z]+-[0-9][0-9]+/)) {
+                    card = substr(title, RSTART, RLENGTH)
+                    card_url = "https://tarken.atlassian.net/browse/" card
+                    highlight(card)
                 }
                 # release branches stand out: "release" in soft red
                 if (cmd == "claude" && match(LABEL, /[Rr]elease\//))
@@ -92,7 +91,12 @@ list() {
                 sub_dir = (path != root && index(path, root "/") == 1) ? substr(path, length(root) + 2) : ""
                 line = "  " MARK " " (sessions > 1 ? DIM sess ":" R : "") wp "  " ICON "  " LABEL
                 if (sub_dir != "") line = line "  " DIM sub_dir R
-                if (pr_url != "" && (badge = pr_badge(prinfo)) != "") line = line "  " badge
+                if (pr_url != "") {
+                    badge = pr_badge(prinfo)
+                    # open PRs: green PR icon first (not in My PRs, where all are open), two spaces from the ci dot
+                    if (prinfo ~ /^OPEN,/) badge = "\033[38;2;158;206;106m" i_pr R (prinfo ~ /,$/ ? " " : "  ") badge
+                    if (badge != "") line = line "  " badge
+                }
                 line = line "  " pane_age(id, cmd, idle) here_tag(id)
                 printf "%s\t%s\t%s\t%s\t%s\n", id, path, line, pr_url, card_url
             }' -v sessions="$(tmux list-sessions | wc -l)" -v my_prs_divider="$(divider $'\uf407' 'My PRs')"
